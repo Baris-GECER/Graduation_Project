@@ -1,9 +1,12 @@
 import asyncio
 import cv2
 import json
+<<<<<<< Updated upstream
 import math
 import os
 import sys
+=======
+>>>>>>> Stashed changes
 import time
 import websockets
 import mediapipe as mp
@@ -11,6 +14,7 @@ import pyautogui
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
+<<<<<<< Updated upstream
 # ==================== CONFIGURATION & SETTINGS ====================
 HOST = "127.0.0.1"
 PORT = 8765
@@ -84,10 +88,57 @@ class HeadMouseController:
         self.wink_latched = False
         self.last_click_time = 0.0
         self.click_cooldown = 0.5
+=======
+
+class VisionService:
+    def __init__(self):
+        self.processor = BaseProcessor()
+        self.hand_tracker = HandTracker()
+
+        server_cfg = self.processor.config["server"]
+        self.host = server_cfg["host"]
+        self.port = server_cfg["port"]
+
+        preview_cfg = self.processor.config.get("preview", {})
+        self.stream_preview = True
+        self.preview_width = int(preview_cfg.get("width", 800))
+        self.preview_height = int(preview_cfg.get("height", 450))
+        self.preview_quality = int(preview_cfg.get("quality", 65))
+        self.preview_fps = float(preview_cfg.get("fps", 24.0))
+        self.last_preview_time = 0.0
+
+    async def _listen_client(self, websocket):
+        try:
+            async for message in websocket:
+                data = json.loads(message)
+                if data.get("type") == "set_preview":
+                    self.stream_preview = bool(data.get("enabled", True))
+                    if "width" in data:
+                        self.preview_width = int(data["width"])
+                    if "height" in data:
+                        self.preview_height = int(data["height"])
+                    if "quality" in data:
+                        self.preview_quality = int(data["quality"])
+                    if "fps" in data:
+                        self.preview_fps = float(data["fps"])
+        except Exception:
+            pass
+
+    async def handler(self, websocket):
+        print("[VisionService] Godot client connected.")
+        listener_task = asyncio.create_task(self._listen_client(websocket))
+        try:
+            while True:
+                frame = self.processor.get_frame()
+                if frame is None:
+                    await asyncio.sleep(0.005)
+                    continue
+>>>>>>> Stashed changes
 
 wasd_ctrl = WASDController()
 face_ctrl = HeadMouseController()
 
+<<<<<<< Updated upstream
 cap = cv2.VideoCapture(0)
 cap.set(cv2.CAP_PROP_FRAME_WIDTH, WINDOW_W)
 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, WINDOW_H)
@@ -228,6 +279,46 @@ async def camera_loop():
                 
                 face_ctrl.prev_target_x, face_ctrl.prev_target_y = target_x, target_y
                 pyautogui.moveTo(int(target_x), int(target_y), _pause=False)
+=======
+                payload = {
+                    "type": "frame_data",
+                    "hands": hands_data,
+                    "debug": {
+                        "hands": [
+                            {
+                                "handedness": h.get("handedness", "Hand"),
+                                "is_pinching": h.get("is_pinching", False),
+                                "landmarks": h.get("landmarks", []),
+                            }
+                            for h in hands_data
+                        ],
+                        "eyes": [],
+                    },
+                }
+
+                now = time.monotonic()
+                preview_interval = 1.0 / max(1.0, self.preview_fps)
+                if self.stream_preview and (now - self.last_preview_time) >= preview_interval:
+                    encoded = self.processor.encode_frame_base64(
+                        frame,
+                        width=self.preview_width,
+                        height=self.preview_height,
+                        quality=self.preview_quality,
+                    )
+                    if encoded:
+                        payload["frame_b64"] = encoded
+                        self.last_preview_time = now
+
+                await websocket.send(json.dumps(payload))
+                await asyncio.sleep(0.002)
+
+        except websockets.exceptions.ConnectionClosed:
+            print("[VisionService] Godot client disconnected.")
+        except Exception as e:
+            print(f"[VisionServiceError] {e}")
+        finally:
+            listener_task.cancel()
+>>>>>>> Stashed changes
 
             # Wink Clicks
             l_top, l_bottom = f_marks[159], f_marks[145]
@@ -305,7 +396,9 @@ async def main():
             await asyncio.sleep(0.1)
     sys.exit(0)
 
+
 if __name__ == "__main__":
+<<<<<<< Updated upstream
     try:
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):
@@ -314,3 +407,15 @@ if __name__ == "__main__":
         landmarker.close()
         cv2.destroyAllWindows()
         print("[VisionService] Shutdown complete.")
+=======
+    print("[PythonBoot] Starting Vision Service script...")
+    service = VisionService()
+    try:
+        asyncio.run(service.start())
+    except Exception as e:
+        print(f"[PythonBootCRITICAL ERROR] Failed to start service: {e}")
+        input("Press Enter to close this window...")
+    except KeyboardInterrupt:
+        service.processor.release()
+        print("[PythonBoot] Interrupted by user.")
+>>>>>>> Stashed changes

@@ -1,6 +1,7 @@
 [gd_scene format=3 uid="uid://dvbvpkxu8pbfd"]
 
 [ext_resource type="Script" uid="uid://cut3jcepgqy5v" path="res://test.gd" id="1_unat0"]
+[ext_resource type="Script" uid="uid://d1q8c774owsje" path="res://addons/vision_framework/nodes/vision_camera_overlay.gd" id="2_vfmdv"]
 
 [node name="VisionTest" type="Node2D" unique_id=1030495325]
 script = ExtResource("1_unat0")
@@ -35,3 +36,7 @@ offset_left = 1052.0
 offset_right = 1152.0
 offset_bottom = 100.0
 color = Color(0.6666667, 0.6666667, 0.6666667, 1)
+
+[node name="Node" type="CanvasLayer" parent="." unique_id=603374949]
+layer = -10
+script = ExtResource("2_vfmdv")

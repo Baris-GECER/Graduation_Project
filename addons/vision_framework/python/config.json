@@ -1,17 +1,21 @@
 {
   "camera": {
     "device_id": 0,
-    "width": 640,
-    "height": 480,
-    "fps": 30
+    "width": 1280,
+    "height": 720,
+    "fps": 24
+  },
+  "preview": {
+    "width": 800,
+    "height": 450,
+    "quality": 65,
+    "fps": 24
   },
   "server": {
     "host": "127.0.0.1",
     "port": 8765
   },
   "modules": {
-    "hand_tracking": true,
-    "face_tracking": false,
-    "posture_tracking": false
+    "hand_tracking": true
   }
 }
