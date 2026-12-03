@@ -22,8 +22,12 @@ if not os.path.exists(MODEL_PATH):
     raise FileNotFoundError(f"CRITICAL ERROR: File not found at {MODEL_PATH}")
 
 WINDOW_W, WINDOW_H = 640, 360
-DEAD_ZONE = 0.08
-SWAP_EYES = False  # False = user's actual left/right eye; True = screen side
+ANCHOR_X, ANCHOR_Y = 0.75, 0.56  # Az bir şey daha sağa alınmış konum
+DEAD_ZONE = 0.11                 # Aşağı/yukarı hareketlerde daha dengeli tepki yarıçapı
+JOYSTICK_SMOOTHING = 0.60        # Parmak pozisyonu yumuşatma (0.0 - 0.85)
+DIRECTION_HOLD_SEC = 0.06        # Yön titremesini önleme süresi
+HAND_HOLD_SEC = 0.30             # Alt kısımdaki anlık kopmalarda son pozisyonu koruma
+SWAP_EYES = False                # False = kullanıcının gerçek sol/sağ gözü; True = ekran tarafı
 
 pyautogui.FAILSAFE = False
 SCREEN_W, SCREEN_H = pyautogui.size()
@@ -39,29 +43,32 @@ hand_options = HandLandmarkerOptions(
     base_options=BaseOptions(model_asset_path=MODEL_PATH),
     running_mode=VisionRunningMode.VIDEO,
     num_hands=2,
-    min_hand_detection_confidence=0.6,
-    min_hand_presence_confidence=0.6,
-    min_tracking_confidence=0.5
+    min_hand_detection_confidence=0.30,
+    min_hand_presence_confidence=0.30,
+    min_tracking_confidence=0.25
 )
 landmarker = HandLandmarker.create_from_options(hand_options)
-THUMB_TIP, INDEX_FINGER_TIP = 4, 8
+INDEX_FINGER_TIP = 8
 
 # 2. Face Setup
 mp_face_mesh = mp.solutions.face_mesh
 face_mesh = mp_face_mesh.FaceMesh(
     max_num_faces=1,
     refine_landmarks=True,
-    min_detection_confidence=0.7,
-    min_tracking_confidence=0.7
+    min_detection_confidence=0.6,
+    min_tracking_confidence=0.6
 )
 
 # ==================== STATE CONTROLLERS ====================
 class WASDController:
     def __init__(self):
-        self.calib_x, self.calib_y = 0.5, 0.5
-        self.is_joystick_active = False
-        self.prev_pinching = False
+        self.calib_x, self.calib_y = ANCHOR_X, ANCHOR_Y
+        self.smooth_x, self.smooth_y = ANCHOR_X, ANCHOR_Y
+        self.last_index_x, self.last_index_y = ANCHOR_X, ANCHOR_Y
+        self.last_seen_time = 0.0
         self.direction = "STOP"
+        self.candidate_direction = "STOP"
+        self.candidate_since = 0.0
         self.latest_payload = {
             "type": "frame_data",
             "hands": [],
@@ -82,9 +89,9 @@ class HeadMouseController:
         self.prev_target_x, self.prev_target_y = pyautogui.position()
 
         # === TUNING PARAMETERS ===
-        self.smoothing = 0.88          # Higher = smoother (keeps anti-shake)
-        self.sensitivity = 1.00        # 1.0 = full screen range (was the problem)
-        self.center_deadzone = 0.032   # Still ignores tiny movements near center
+        self.smoothing = 0.88
+        self.sensitivity = 1.00
+        self.center_deadzone = 0.032
 
         self.blink_threshold = 0.018
         self.wink_latched = False
@@ -114,68 +121,83 @@ async def camera_loop():
             frame = cv2.flip(frame, 1)
             h, w, _ = frame.shape
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            timestamp_ms = int(time.time() * 1000)
+            now_sec = time.time()
+            timestamp_ms = int(now_sec * 1000)
 
             # --- PROCESS HANDS (WASD) ---
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             hand_result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
-            wasd_ctrl.direction = "STOP"
-            is_pinching = False
+            raw_dir = "STOP"
             hand_detected = False
             raw_landmarks_list = []
+            active_ix, active_iy = None, None
 
             if hand_result.hand_landmarks:
-                for i, hand_landmarks in enumerate(hand_result.hand_landmarks):
+                for hand_landmarks in hand_result.hand_landmarks:
                     hand_detected = True
                     raw_landmarks_list = [{"x": lm.x, "y": lm.y, "z": lm.z} for lm in hand_landmarks]
 
-                    thumb = hand_landmarks[THUMB_TIP]
                     index = hand_landmarks[INDEX_FINGER_TIP]
-                    pinch_dist_px = math.hypot((thumb.x - index.x) * w, (thumb.y - index.y) * h)
-                    is_pinching = (pinch_dist_px / min(w, h)) < 0.09
-
-                    if is_pinching and not wasd_ctrl.prev_pinching:
-                        wasd_ctrl.is_joystick_active = not wasd_ctrl.is_joystick_active
-                        if wasd_ctrl.is_joystick_active:
-                            wasd_ctrl.calib_x, wasd_ctrl.calib_y = index.x, index.y
-                    wasd_ctrl.prev_pinching = is_pinching
-
-                    if wasd_ctrl.is_joystick_active:
-                        px_diff_x = (index.x - wasd_ctrl.calib_x) * w
-                        px_diff_y = (index.y - wasd_ctrl.calib_y) * h
-                        distance = math.hypot(px_diff_x, px_diff_y)
-                        dead_zone_radius = int(DEAD_ZONE * min(w, h))
-
-                        move_left = px_diff_x < -dead_zone_radius
-                        move_right = px_diff_x > dead_zone_radius
-                        move_up = px_diff_y < -dead_zone_radius
-                        move_down = px_diff_y > dead_zone_radius
-
-                        if distance < dead_zone_radius or (not (move_left or move_right or move_up or move_down)):
-                            wasd_ctrl.direction = "STOP"
-                        elif move_up and move_right:
-                            wasd_ctrl.direction = "UP_RIGHT"      # W + D (Top-Right)
-                        elif move_up and move_left:
-                            wasd_ctrl.direction = "UP_LEFT"       # W + A (Top-Left)
-                        elif move_down and move_right:
-                            wasd_ctrl.direction = "DOWN_RIGHT"    # S + D (Bottom-Right)
-                        elif move_down and move_left:
-                            wasd_ctrl.direction = "DOWN_LEFT"     # S + A (Bottom-Left)
-                        elif move_up:
-                            wasd_ctrl.direction = "UP"            # W
-                        elif move_down:
-                            wasd_ctrl.direction = "DOWN"          # S
-                        elif move_right:
-                            wasd_ctrl.direction = "RIGHT"         # D
-                        elif move_left:
-                            wasd_ctrl.direction = "LEFT"          # A
-
-                    tip_px = (int(index.x * w), int(index.y * h))
-                    cv2.circle(frame, tip_px, 8, (0, 0, 255) if is_pinching else (255, 0, 0), -1)
+                    active_ix, active_iy = index.x, index.y
+                    wasd_ctrl.last_index_x, wasd_ctrl.last_index_y = active_ix, active_iy
+                    wasd_ctrl.last_seen_time = now_sec
                     break
+            elif (now_sec - wasd_ctrl.last_seen_time) <= HAND_HOLD_SEC:
+                hand_detected = True
+                active_ix, active_iy = wasd_ctrl.last_index_x, wasd_ctrl.last_index_y
+                raw_landmarks_list = [{"x": active_ix, "y": active_iy, "z": 0.0}]
+
+            if hand_detected and active_ix is not None and active_iy is not None:
+                wasd_ctrl.smooth_x = (
+                    JOYSTICK_SMOOTHING * wasd_ctrl.smooth_x
+                    + (1.0 - JOYSTICK_SMOOTHING) * active_ix
+                )
+                wasd_ctrl.smooth_y = (
+                    JOYSTICK_SMOOTHING * wasd_ctrl.smooth_y
+                    + (1.0 - JOYSTICK_SMOOTHING) * active_iy
+                )
+
+                px_diff_x = (wasd_ctrl.smooth_x - wasd_ctrl.calib_x) * w
+                px_diff_y = (wasd_ctrl.smooth_y - wasd_ctrl.calib_y) * h
+                distance = math.hypot(px_diff_x, px_diff_y)
+                dead_zone_radius = int(DEAD_ZONE * min(w, h))
+
+                move_left = px_diff_x < -dead_zone_radius
+                move_right = px_diff_x > dead_zone_radius
+                move_up = px_diff_y < -dead_zone_radius
+                move_down = px_diff_y > dead_zone_radius
+
+                if distance < dead_zone_radius or (not (move_left or move_right or move_up or move_down)):
+                    raw_dir = "STOP"
+                elif move_up and move_right:
+                    raw_dir = "UP_RIGHT"      # W + D
+                elif move_up and move_left:
+                    raw_dir = "UP_LEFT"       # W + A
+                elif move_down and move_right:
+                    raw_dir = "DOWN_RIGHT"    # S + D
+                elif move_down and move_left:
+                    raw_dir = "DOWN_LEFT"     # S + A
+                elif move_up:
+                    raw_dir = "UP"            # W
+                elif move_down:
+                    raw_dir = "DOWN"          # S
+                elif move_right:
+                    raw_dir = "RIGHT"         # D
+                elif move_left:
+                    raw_dir = "LEFT"          # A
+
+                tip_px = (int(active_ix * w), int(active_iy * h))
+                cv2.circle(frame, tip_px, 8, (255, 0, 0), -1)
             else:
-                wasd_ctrl.prev_pinching = False
+                wasd_ctrl.smooth_x, wasd_ctrl.smooth_y = ANCHOR_X, ANCHOR_Y
+                raw_dir = "STOP"
+
+            if raw_dir != wasd_ctrl.candidate_direction:
+                wasd_ctrl.candidate_direction = raw_dir
+                wasd_ctrl.candidate_since = now_sec
+            elif (now_sec - wasd_ctrl.candidate_since) >= DIRECTION_HOLD_SEC:
+                wasd_ctrl.direction = wasd_ctrl.candidate_direction
 
             # Map current camera direction (including diagonals) to a simulated keyboard vector
             virtual_x, virtual_y = 0.0, 0.0
@@ -241,7 +263,6 @@ async def camera_loop():
                         face_ctrl.calibrated = True
                         print("[VisionService] Head Mouse Calibration Complete.")
                 else:
-                    # Normalize safely
                     denom_x = face_ctrl.x_max_bound - face_ctrl.x_min_bound
                     denom_y = face_ctrl.y_max_bound - face_ctrl.y_min_bound
 
@@ -250,7 +271,6 @@ async def camera_loop():
                     norm_x = max(0.0, min(1.0, norm_x))
                     norm_y = max(0.0, min(1.0, norm_y))
 
-                    # Dead zone (only near center)
                     dx = norm_x - 0.5
                     dy = norm_y - 0.5
                     if abs(dx) < face_ctrl.center_deadzone:
@@ -258,7 +278,6 @@ async def camera_loop():
                     if abs(dy) < face_ctrl.center_deadzone:
                         norm_y = 0.5
 
-                    # Sensitivity (now 1.0 so full range is available)
                     norm_x = 0.5 + (norm_x - 0.5) * face_ctrl.sensitivity
                     norm_y = 0.5 + (norm_y - 0.5) * face_ctrl.sensitivity
                     norm_x = max(0.0, min(1.0, norm_x))
@@ -267,7 +286,6 @@ async def camera_loop():
                     target_x = norm_x * (SCREEN_W - 1)
                     target_y = norm_y * (SCREEN_H - 1)
 
-                    # Smoothing
                     alpha = 1.0 - face_ctrl.smoothing
                     target_x = alpha * target_x + face_ctrl.smoothing * face_ctrl.prev_target_x
                     target_y = alpha * target_y + face_ctrl.smoothing * face_ctrl.prev_target_y
@@ -275,9 +293,6 @@ async def camera_loop():
                     face_ctrl.prev_target_x, face_ctrl.prev_target_y = target_x, target_y
                     pyautogui.moveTo(int(target_x), int(target_y), _pause=False)
 
-                # Wink Actions (USER'S actual left & right eye):
-                # User's LEFT eye  -> Left mouse click
-                # User's RIGHT eye -> Spawn yellow dot in Godot (no right mouse click)
                 l_top, l_bottom = f_marks[159], f_marks[145]
                 r_top, r_bottom = f_marks[386], f_marks[374]
 
@@ -305,7 +320,6 @@ async def camera_loop():
                 else:
                     face_ctrl.wink_latched = False
 
-                # Draw Eye Dots
                 if not eye_a_closed:
                     cv2.circle(frame, (int(f_marks[468].x * w), int(f_marks[468].y * h)), 4, (0, 255, 0), -1)
                 if not eye_b_closed:
@@ -323,41 +337,38 @@ async def camera_loop():
                 "right_wink": right_wink_event,
                 "head_calibrated": face_ctrl.calibrated,
                 "hands": [{
-                    "hand_id": 0, "id": 0, "handedness": "Right", "is_pinching": is_pinching,
+                    "hand_id": 0, "id": 0, "handedness": "Right", "is_pinching": False,
                     "landmarks": raw_landmarks_list
                 }] if hand_detected else []
             }
 
             # --- DRAW UI OVERLAYS ---
-            if wasd_ctrl.is_joystick_active:
-                cx, cy = int(wasd_ctrl.calib_x * w), int(wasd_ctrl.calib_y * h)
-                radius = int(DEAD_ZONE * min(w, h))
-                cv2.circle(frame, (cx, cy), radius, (0, 255, 0), 2)
-                cv2.circle(frame, (cx, cy), 4, (0, 255, 0), -1)
-                offset = int(radius * 0.707)
-                cv2.line(frame, (cx - offset, cy - offset), (cx + offset, cy + offset), (0, 140, 0), 1)
-                cv2.line(frame, (cx + offset, cy - offset), (cx - offset, cy + offset), (0, 140, 0), 1)
+            cx, cy = int(wasd_ctrl.calib_x * w), int(wasd_ctrl.calib_y * h)
+            radius = int(DEAD_ZONE * min(w, h))
+            cv2.circle(frame, (cx, cy), radius, (0, 255, 0), 2)
+            cv2.circle(frame, (cx, cy), 4, (0, 255, 0), -1)
+            offset = int(radius * 0.707)
+            cv2.line(frame, (cx - offset, cy - offset), (cx + offset, cy + offset), (0, 140, 0), 1)
+            cv2.line(frame, (cx + offset, cy - offset), (cx - offset, cy + offset), (0, 140, 0), 1)
 
-                w_active = wasd_ctrl.direction in ("UP", "UP_LEFT", "UP_RIGHT")
-                s_active = wasd_ctrl.direction in ("DOWN", "DOWN_LEFT", "DOWN_RIGHT")
-                a_active = wasd_ctrl.direction in ("LEFT", "UP_LEFT", "DOWN_LEFT")
-                d_active = wasd_ctrl.direction in ("RIGHT", "UP_RIGHT", "DOWN_RIGHT")
+            w_active = wasd_ctrl.direction in ("UP", "UP_LEFT", "UP_RIGHT")
+            s_active = wasd_ctrl.direction in ("DOWN", "DOWN_LEFT", "DOWN_RIGHT")
+            a_active = wasd_ctrl.direction in ("LEFT", "UP_LEFT", "DOWN_LEFT")
+            d_active = wasd_ctrl.direction in ("RIGHT", "UP_RIGHT", "DOWN_RIGHT")
 
-                label_map = {
-                    "UP_RIGHT": "W + D",
-                    "UP_LEFT": "W + A",
-                    "DOWN_RIGHT": "S + D",
-                    "DOWN_LEFT": "S + A",
-                }
-                dir_label = label_map.get(wasd_ctrl.direction, wasd_ctrl.direction)
+            label_map = {
+                "UP_RIGHT": "W + D",
+                "UP_LEFT": "W + A",
+                "DOWN_RIGHT": "S + D",
+                "DOWN_LEFT": "S + A",
+            }
+            dir_label = label_map.get(wasd_ctrl.direction, wasd_ctrl.direction)
 
-                cv2.putText(frame, "W", (cx - 8, cy - radius - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if w_active else (0, 255, 0), 2)
-                cv2.putText(frame, "S", (cx - 6, cy + radius + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if s_active else (0, 255, 0), 2)
-                cv2.putText(frame, "A", (cx - radius - 18, cy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if a_active else (0, 255, 0), 2)
-                cv2.putText(frame, "D", (cx + radius + 6, cy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if d_active else (0, 255, 0), 2)
-                cv2.putText(frame, f"WASD: {dir_label}", (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if wasd_ctrl.direction != "STOP" else (0, 255, 0), 2)
-            else:
-                cv2.putText(frame, "Pinch once to toggle WASD Joystick", (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 255), 1)
+            cv2.putText(frame, "W", (cx - 8, cy - radius - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if w_active else (0, 255, 0), 2)
+            cv2.putText(frame, "S", (cx - 6, cy + radius + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if s_active else (0, 255, 0), 2)
+            cv2.putText(frame, "A", (cx - radius - 18, cy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if a_active else (0, 255, 0), 2)
+            cv2.putText(frame, "D", (cx + radius + 6, cy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if d_active else (0, 255, 0), 2)
+            cv2.putText(frame, f"WASD: {dir_label}", (15, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255) if wasd_ctrl.direction != "STOP" else (0, 255, 0), 2)
 
             cv2.imshow("Vision Framework Feed", frame)
             if not window_initialized:
