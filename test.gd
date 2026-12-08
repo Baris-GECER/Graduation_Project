@@ -19,6 +19,15 @@ extends Node2D
 @export var keep_game_on_top: bool = true
 @export var start_borderless: bool = false
 
+# Gömülü kamera arayüz ayarları (sol üst konum)
+@export var cam_view_size: Vector2 = Vector2(480, 270)
+@export var cam_view_margin: Vector2 = Vector2(16, 16)
+
+# Python VisionService otomatik başlatma/kapatma ayarları
+@export var auto_start_python: bool = true
+@export var python_executable: String = "python"
+@export var python_script_path: String = "res://addons/vision_framework/python/main.py"
+
 var virtual_input := Vector2.ZERO
 var _smoothed_virtual := Vector2.ZERO
 var _head_calibrated := false
@@ -30,14 +39,22 @@ var _active_dots: Array[Dictionary] = []
 var _enemy_blocks: Array[ColorRect] = []
 var _spawn_timer := 0.0
 var _rng := RandomNumberGenerator.new()
+var _python_pid: int = -1
+
 var _close_btn: Button
 var _game_over_panel: Control
 var _game_over_label: Label
 var _try_again_btn: Button
 var _close_game_btn: Button
 
+var _cam_layer: CanvasLayer
+var _cam_panel: PanelContainer
+var _cam_rect: TextureRect
+var _cam_status_label: Label
+
 func _ready() -> void:
 	_rng.randomize()
+	_start_python_service()
 	hand_pointer.pivot_offset = hand_pointer.size * 0.5
 
 	var win := get_window()
@@ -50,6 +67,7 @@ func _ready() -> void:
 
 	_reset_player_to_center()
 	_create_close_button()
+	_create_embedded_camera_view()
 	_create_game_over_ui()
 
 	var bridge := get_node_or_null("/root/VisionBridge")
@@ -63,9 +81,36 @@ func _ready() -> void:
 				bridge.connect("right_wink", _on_right_wink)
 			if bridge.has_signal("head_calibrated"):
 				bridge.connect("head_calibrated", _on_head_calibrated)
+			if bridge.has_signal("camera_frame_updated"):
+				bridge.connect("camera_frame_updated", _on_camera_frame_updated)
 		_set_status("VisionBridge Connected. Waiting for calibration...")
 	else:
 		_set_status("Error: VisionBridge Autoload not found!")
+
+func _start_python_service() -> void:
+	if not auto_start_python:
+		return
+
+	var abs_script := ProjectSettings.globalize_path(python_script_path)
+	if not FileAccess.file_exists(abs_script):
+		push_warning("[VisionService] Python script not found: %s" % abs_script)
+		return
+
+	var args := PackedStringArray([abs_script])
+	_python_pid = OS.create_process(python_executable, args, false)
+	if _python_pid <= 0:
+		push_warning("[VisionService] Failed to start Python process. Executable: %s" % python_executable)
+	else:
+		print("[VisionService] Started Python process PID=", _python_pid)
+
+func _stop_python_service() -> void:
+	if _python_pid > 0:
+		if OS.is_process_running(_python_pid):
+			OS.kill(_python_pid)
+		_python_pid = -1
+
+func _exit_tree() -> void:
+	_stop_python_service()
 
 func _reset_player_to_center() -> void:
 	var vp_size := get_viewport_rect().size
@@ -85,6 +130,48 @@ func _create_close_button() -> void:
 	_close_btn.pressed.connect(_quit_game)
 	layer.add_child(_close_btn)
 	_position_close_button()
+
+func _create_embedded_camera_view() -> void:
+	_cam_layer = CanvasLayer.new()
+	_cam_layer.layer = 50
+	add_child(_cam_layer)
+
+	_cam_panel = PanelContainer.new()
+	_cam_panel.size = cam_view_size
+	_cam_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.08, 0.08, 0.08, 0.88)
+	style.border_color = Color(0.35, 0.35, 0.35, 0.95)
+	style.set_border_width_all(2)
+	style.set_corner_radius_all(6)
+	_cam_panel.add_theme_stylebox_override("panel", style)
+	_cam_layer.add_child(_cam_panel)
+
+	var overlay_root := Control.new()
+	overlay_root.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	overlay_root.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	overlay_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_cam_panel.add_child(overlay_root)
+
+	_cam_rect = TextureRect.new()
+	_cam_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_cam_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_cam_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	_cam_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	overlay_root.add_child(_cam_rect)
+
+	_cam_status_label = Label.new()
+	_cam_status_label.text = "Camera Feed Waiting..."
+	_cam_status_label.set_anchors_preset(Control.PRESET_CENTER)
+	_cam_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_cam_status_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_cam_status_label.add_theme_font_size_override("font_size", 13)
+	_cam_status_label.add_theme_color_override("font_color", Color(0.8, 0.8, 0.8))
+	_cam_status_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	overlay_root.add_child(_cam_status_label)
+
+	_position_camera_view()
 
 func _create_game_over_ui() -> void:
 	var layer := CanvasLayer.new()
@@ -127,6 +214,12 @@ func _position_close_button() -> void:
 	var vp_size := get_viewport_rect().size
 	_close_btn.position = Vector2(max(0.0, vp_size.x - _close_btn.size.x - 12.0), 12.0)
 
+func _position_camera_view() -> void:
+	if _cam_panel == null:
+		return
+	_cam_panel.size = cam_view_size
+	_cam_panel.position = cam_view_margin
+
 func _position_game_over_ui() -> void:
 	if _game_over_panel == null:
 		return
@@ -136,6 +229,7 @@ func _position_game_over_ui() -> void:
 	_game_over_panel.position = (vp_size - panel_size) * 0.5
 
 func _quit_game() -> void:
+	_stop_python_service()
 	get_tree().quit()
 
 func _restart_game() -> void:
@@ -176,6 +270,8 @@ func _set_status(msg: String) -> void:
 
 func _process(delta: float) -> void:
 	_position_close_button()
+	_position_camera_view()
+
 	if _is_game_over:
 		_position_game_over_ui()
 		return
@@ -360,6 +456,12 @@ func _check_player_enemy_collisions() -> void:
 		if player_rect.intersects(enemy_rect):
 			_trigger_game_over()
 			return
+
+func _on_camera_frame_updated(tex: Texture2D) -> void:
+	if _cam_rect != null and tex != null:
+		_cam_rect.texture = tex
+		if _cam_status_label != null:
+			_cam_status_label.visible = false
 
 func _on_head_calibrated(calibrated: bool = true) -> void:
 	if calibrated:

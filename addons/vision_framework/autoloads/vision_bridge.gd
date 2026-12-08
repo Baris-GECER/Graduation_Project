@@ -1,101 +1,93 @@
 extends Node
 
-signal hand_detected(hand_id: int, handedness: String, is_pinching: bool)
-signal gesture_triggered(gesture_name: String)
 signal landmark_updated(hand_id: int, landmarks: Array)
+signal hand_detected(hand_id: int, handedness: String, is_pinching: bool)
+signal right_wink()
+signal head_calibrated(calibrated: bool)
+signal camera_frame_updated(texture: Texture2D)
 
-@export var use_standalone_binary: bool = false
-@export var server_port: int = 8765
+@export var ws_url: String = "ws://127.0.0.1:8765"
 
-var socket := WebSocketPeer.new()
-var python_process_id: int = -1
-var is_connected_to_server := bool(false)
-var ws_url := "ws://127.0.0.1:8765"
+var _socket := WebSocketPeer.new()
+var _connected_logged := false
+var _last_calibrated := false
+var _debug_msg_count := 0
 
 func _ready() -> void:
-	# Enable close request interception to guarantee process termination
-	get_tree().set_auto_accept_quit(false)
-	
-	_launch_python_process()
-	_connect_to_server()
+	print("[VisionBridge] _ready running, target ws_url=", ws_url)
+	_connect_socket()
+
+func _connect_socket() -> void:
+	_socket = WebSocketPeer.new()
+	var err := _socket.connect_to_url(ws_url)
+	if err != OK:
+		push_warning("[VisionBridge] WebSocket connect error: %s" % err)
 
 func _process(_delta: float) -> void:
-	socket.poll()
-	var state := socket.get_ready_state()
-	
-	if state == WebSocketPeer.STATE_OPEN:
-		if not is_connected_to_server:
-			is_connected_to_server = true
-			print("[VisionBridge] Connected to Python Vision Service.")
-			
-		while socket.get_available_packet_count() > 0:
-			var packet := socket.get_packet()
-			var text_packet := packet.get_string_from_utf8()
-			_parse_packet(text_packet)
-			
-	elif state == WebSocketPeer.STATE_CLOSING:
-		pass
-	elif state == WebSocketPeer.STATE_CLOSED:
-		if is_connected_to_server:
-			is_connected_to_server = false
-			print("[VisionBridge] Disconnected from Vision Service.")
-			# Attempt reconnect after delay if desired
+	_socket.poll()
+	var state := _socket.get_ready_state()
 
-func _connect_to_server() -> void:
-	print("[VisionBridge] Connecting to %s..." % ws_url)
-	socket.connect_to_url(ws_url)
+	match state:
+		WebSocketPeer.STATE_OPEN:
+			if not _connected_logged:
+				print("[VisionBridge] Connected to ", ws_url)
+				_connected_logged = true
 
-func _parse_packet(json_str: String) -> void:
-	var json := JSON.new()
-	var error := json.parse(json_str)
-	if error != OK:
+			while _socket.get_available_packet_count() > 0:
+				var pkt := _socket.get_packet()
+				var raw_text := pkt.get_string_from_utf8()
+				_handle_message(raw_text)
+
+		WebSocketPeer.STATE_CLOSING:
+			pass
+
+		WebSocketPeer.STATE_CLOSED:
+			if _connected_logged:
+				print("[VisionBridge] Disconnected from ", ws_url)
+				_connected_logged = false
+
+func _handle_message(raw_text: String) -> void:
+	var parsed = JSON.parse_string(raw_text)
+	if typeof(parsed) != TYPE_DICTIONARY:
 		return
-		
-	var data = json.get_data()
-	if typeof(data) == TYPE_DICTIONARY:
-		if data.has("hands"):
-			for hand in data["hands"]:
-				var h_id: int = hand["id"]
-				var h_side: String = hand["handedness"]
-				var pinching: bool = hand["is_pinching"]
-				var lms: Array = hand["landmarks"]
-				
-				emit_signal("hand_detected", h_id, h_side, pinching)
-				emit_signal("landmark_updated", h_id, lms)
-				
-				if pinching:
-					emit_signal("gesture_triggered", "pinch_" + h_side.to_lower())
 
-func _launch_python_process() -> void:
-	var script_path = ProjectSettings.globalize_path("res://addons/vision_framework/python/main.py")
-	
-	var python_executable = "python"
-	var args: PackedStringArray = [script_path]
-	
-	if use_standalone_binary:
-		python_executable = ProjectSettings.globalize_path("res://addons/vision_framework/bin/vision_service.exe")
-		args = []
+	var data: Dictionary = parsed
+	if _debug_msg_count < 5:
+		_debug_msg_count += 1
+		print("[VisionBridge] MSG keys: ", data.keys(), " b64 len: ", str(data.get("camera_frame_b64", "")).length())
 
-	print("[VisionBridge] Launching Python process...")
-	
-	# The 3rd parameter (open_console = true) tells Godot to automatically 
-	# spawn a visible terminal window on Windows!
-	python_process_id = OS.create_process(python_executable, args, true)
-	
-	if python_process_id == -1:
-		push_error("[VisionBridge] Failed to launch Python process! Make sure 'python' is added to your system PATH.")
+	if str(data.get("type", "")) != "frame_data":
+		return
 
-func _notification(what: int) -> void:
-	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_EXIT_TREE:
-		_cleanup_process()
-		get_tree().quit()
+	var b64_str: String = str(data.get("camera_frame_b64", ""))
+	if b64_str != "":
+		var jpg_bytes: PackedByteArray = Marshalls.base64_to_raw(b64_str)
+		var img := Image.new()
+		if img.load_jpg_from_buffer(jpg_bytes) == OK:
+			var tex := ImageTexture.create_from_image(img)
+			camera_frame_updated.emit(tex)
 
-func _cleanup_process() -> void:
-	if python_process_id != -1:
-		print("[VisionBridge] Terminating Python process (PID: %d)..." % python_process_id)
-		if OS.has_feature("windows"):
-			OS.execute("taskkill", ["/pid", str(python_process_id), "/f", "/t"])
-		else:
-			OS.execute("kill", ["-9", str(python_process_id)])
-		python_process_id = -1
-	socket.close()
+	var head_cal := bool(data.get("head_calibrated", false))
+	if head_cal and not _last_calibrated:
+		_last_calibrated = true
+		head_calibrated.emit(true)
+
+	if bool(data.get("right_wink", false)):
+		right_wink.emit()
+
+	var hands: Array = data.get("hands", [])
+	if hands.is_empty():
+		landmark_updated.emit(0, [])
+		return
+
+	for h_item in hands:
+		if typeof(h_item) != TYPE_DICTIONARY:
+			continue
+		var h_dict: Dictionary = h_item
+		var hand_id := int(h_dict.get("hand_id", 0))
+		var handedness := str(h_dict.get("handedness", "Right"))
+		var is_pinching := bool(h_dict.get("is_pinching", false))
+		var landmarks: Array = h_dict.get("landmarks", [])
+
+		hand_detected.emit(hand_id, handedness, is_pinching)
+		landmark_updated.emit(hand_id, landmarks)
