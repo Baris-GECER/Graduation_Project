@@ -9,17 +9,24 @@ extends Node2D
 @export var virtual_smoothing: float = 10.0
 @export var turn_speed: float = 12.0
 @export var dot_speed: float = 750.0
-@export var dot_size: float = 12.0
+@export var dot_size: float = 20.0
 @export var dot_lifetime: float = 2.5
 
+@export var player_size: Vector2 = Vector2(72, 72)
 @export var enemy_speed: float = 42.0
-@export var enemy_size: float = 28.0
+@export var enemy_size: float = 48.0
 @export var enemy_spawn_interval: float = 4.5
 @export var max_enemies: int = 4
-@export var keep_game_on_top: bool = true
+@export var keep_game_on_top: bool = false
 @export var start_borderless: bool = false
+@export var fit_to_usable_screen: bool = true
 
-# Gömülü kamera arayüz ayarları (sol üst konum)
+# Piksel art sprite yolları
+@export var player_sprite_path: String = "res://assets/sprites/player_topdown.png"
+@export var enemy_sprite_path: String = "res://assets/sprites/enemy_topdown.png"
+@export var bullet_sprite_path: String = "res://assets/sprites/bullet_topdown.png"
+
+# Gömülü kamera arayüz ayarları (sol üst konum - dikdörtgen)
 @export var cam_view_size: Vector2 = Vector2(480, 270)
 @export var cam_view_margin: Vector2 = Vector2(16, 16)
 
@@ -36,12 +43,16 @@ var _space_latched := false
 var _f11_latched := false
 var _is_game_over := false
 var _active_dots: Array[Dictionary] = []
-var _enemy_blocks: Array[ColorRect] = []
+var _enemy_nodes: Array[TextureRect] = []
 var _spawn_timer := 0.0
 var _rng := RandomNumberGenerator.new()
 var _python_pid: int = -1
 
-var _close_btn: Button
+var _player_tex: Texture2D
+var _enemy_tex: Texture2D
+var _bullet_tex: Texture2D
+var _player_sprite: TextureRect
+
 var _game_over_panel: Control
 var _game_over_label: Label
 var _try_again_btn: Button
@@ -54,19 +65,21 @@ var _cam_status_label: Label
 
 func _ready() -> void:
 	_rng.randomize()
+	_load_pixel_textures()
 	_start_python_service()
-	hand_pointer.pivot_offset = hand_pointer.size * 0.5
+	_setup_player_sprite()
 
 	var win := get_window()
 	if win != null:
+		win.borderless = false
 		win.mode = Window.MODE_WINDOWED
-		win.borderless = start_borderless
 		win.always_on_top = keep_game_on_top
 		win.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
 		win.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_EXPAND
+		if fit_to_usable_screen:
+			_fit_window_to_usable_area(win)
 
 	_reset_player_to_center()
-	_create_close_button()
 	_create_embedded_camera_view()
 	_create_game_over_ui()
 
@@ -86,6 +99,45 @@ func _ready() -> void:
 		_set_status("VisionBridge Connected. Waiting for calibration...")
 	else:
 		_set_status("Error: VisionBridge Autoload not found!")
+
+func _fit_window_to_usable_area(win: Window) -> void:
+	var screen_idx := win.current_screen
+	if screen_idx < 0:
+		screen_idx = 0
+	var usable := DisplayServer.screen_get_usable_rect(screen_idx)
+	if usable.size.x > 0 and usable.size.y > 0:
+		var top_pad := 32
+		var target_size := Vector2i(
+			usable.size.x,
+			max(400, usable.size.y - top_pad)
+		)
+		win.size = target_size
+		win.position = Vector2i(usable.position.x, usable.position.y + top_pad)
+
+func _load_pixel_textures() -> void:
+	if ResourceLoader.exists(player_sprite_path):
+		_player_tex = load(player_sprite_path)
+	if ResourceLoader.exists(enemy_sprite_path):
+		_enemy_tex = load(enemy_sprite_path)
+	if ResourceLoader.exists(bullet_sprite_path):
+		_bullet_tex = load(bullet_sprite_path)
+
+func _setup_player_sprite() -> void:
+	if hand_pointer == null:
+		return
+	hand_pointer.custom_minimum_size = Vector2.ZERO
+	hand_pointer.size = player_size
+	hand_pointer.pivot_offset = hand_pointer.size * 0.5
+	hand_pointer.self_modulate = Color(1.0, 1.0, 1.0, 0.0)
+	_player_sprite = TextureRect.new()
+	_player_sprite.name = "PixelSprite"
+	_player_sprite.texture = _player_tex
+	_player_sprite.custom_minimum_size = Vector2.ZERO
+	_player_sprite.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_player_sprite.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	_player_sprite.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hand_pointer.add_child(_player_sprite)
+	_player_sprite.size = hand_pointer.size
 
 func _start_python_service() -> void:
 	if not auto_start_python:
@@ -114,22 +166,12 @@ func _exit_tree() -> void:
 
 func _reset_player_to_center() -> void:
 	var vp_size := get_viewport_rect().size
+	hand_pointer.size = player_size
 	hand_pointer.pivot_offset = hand_pointer.size * 0.5
+	if _player_sprite != null:
+		_player_sprite.size = hand_pointer.size
 	hand_pointer.position = (vp_size - hand_pointer.size) * 0.5
 	hand_pointer.rotation = 0.0
-
-func _create_close_button() -> void:
-	var layer := CanvasLayer.new()
-	layer.layer = 100
-	add_child(layer)
-
-	_close_btn = Button.new()
-	_close_btn.text = "✕"
-	_close_btn.size = Vector2(44, 44)
-	_close_btn.tooltip_text = "Oyunu Kapat (ESC / F12)"
-	_close_btn.pressed.connect(_quit_game)
-	layer.add_child(_close_btn)
-	_position_close_button()
 
 func _create_embedded_camera_view() -> void:
 	_cam_layer = CanvasLayer.new()
@@ -208,12 +250,6 @@ func _create_game_over_ui() -> void:
 
 	_position_game_over_ui()
 
-func _position_close_button() -> void:
-	if _close_btn == null:
-		return
-	var vp_size := get_viewport_rect().size
-	_close_btn.position = Vector2(max(0.0, vp_size.x - _close_btn.size.x - 12.0), 12.0)
-
 func _position_camera_view() -> void:
 	if _cam_panel == null:
 		return
@@ -233,13 +269,13 @@ func _quit_game() -> void:
 	get_tree().quit()
 
 func _restart_game() -> void:
-	for enemy in _enemy_blocks:
+	for enemy in _enemy_nodes:
 		if is_instance_valid(enemy):
 			enemy.queue_free()
-	_enemy_blocks.clear()
+	_enemy_nodes.clear()
 
 	for item in _active_dots:
-		var dot: ColorRect = item.get("node")
+		var dot: TextureRect = item.get("node")
 		if is_instance_valid(dot):
 			dot.queue_free()
 	_active_dots.clear()
@@ -269,7 +305,6 @@ func _set_status(msg: String) -> void:
 		status_label.text = msg
 
 func _process(delta: float) -> void:
-	_position_close_button()
 	_position_camera_view()
 
 	if _is_game_over:
@@ -284,7 +319,10 @@ func _process(delta: float) -> void:
 	if win != null:
 		if Input.is_key_pressed(KEY_F11) and not _f11_latched:
 			if win.mode == Window.MODE_FULLSCREEN:
+				win.borderless = false
 				win.mode = Window.MODE_WINDOWED
+				if fit_to_usable_screen:
+					_fit_window_to_usable_area(win)
 			else:
 				win.mode = Window.MODE_FULLSCREEN
 			_f11_latched = true
@@ -299,7 +337,7 @@ func _process(delta: float) -> void:
 	if Input.is_key_pressed(KEY_A): key_dir.x -= 1.0
 	if Input.is_key_pressed(KEY_D): key_dir.x += 1.0
 
-	# Quick manual test key (Space) for yellow dot spawning
+	# Quick manual test key (Space) for projectile spawning
 	if Input.is_key_pressed(KEY_SPACE) and not _space_latched:
 		_spawn_yellow_dot()
 		_space_latched = true
@@ -330,8 +368,8 @@ func _process(delta: float) -> void:
 		hand_pointer.position.x = clamp(hand_pointer.position.x, 0.0, viewport_size.x - hand_pointer.size.x)
 		hand_pointer.position.y = clamp(hand_pointer.position.y, 0.0, viewport_size.y - hand_pointer.size.y)
 
-	# 3. Spawn red blocks only after Python head calibration completes
-	if _head_calibrated and _enemy_blocks.size() < max_enemies:
+	# 3. Spawn enemies only after Python head calibration completes
+	if _head_calibrated and _enemy_nodes.size() < max_enemies:
 		_spawn_timer += delta
 		if _spawn_timer >= enemy_spawn_interval:
 			_spawn_timer = 0.0
@@ -344,9 +382,12 @@ func _process(delta: float) -> void:
 
 func _spawn_enemy_block() -> void:
 	var viewport_size := get_viewport_rect().size
-	var enemy := ColorRect.new()
-	enemy.color = Color.RED
-	enemy.size = Vector2(enemy_size, enemy_size)
+	var enemy := TextureRect.new()
+	enemy.texture = _enemy_tex
+	enemy.custom_minimum_size = Vector2.ZERO
+	enemy.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	enemy.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	enemy.mouse_filter = Control.MOUSE_FILTER_IGNORE
 
 	var edge := _rng.randi_range(0, 3)
 	var pos := Vector2.ZERO
@@ -360,33 +401,45 @@ func _spawn_enemy_block() -> void:
 		3: # Right edge
 			pos = Vector2(viewport_size.x, _rng.randf_range(0.0, max(0.0, viewport_size.y - enemy_size)))
 
-	enemy.position = pos
 	add_child(enemy)
-	_enemy_blocks.append(enemy)
+	enemy.size = Vector2(enemy_size, enemy_size)
+	enemy.pivot_offset = enemy.size * 0.5
+	enemy.position = pos
+	_enemy_nodes.append(enemy)
 
 func _update_enemies(delta: float) -> void:
 	var player_center := hand_pointer.position + hand_pointer.size * 0.5
-	for i in range(_enemy_blocks.size() - 1, -1, -1):
-		var enemy: ColorRect = _enemy_blocks[i]
+	for i in range(_enemy_nodes.size() - 1, -1, -1):
+		var enemy: TextureRect = _enemy_nodes[i]
 		if not is_instance_valid(enemy):
-			_enemy_blocks.remove_at(i)
+			_enemy_nodes.remove_at(i)
 			continue
 
+		enemy.pivot_offset = enemy.size * 0.5
 		var enemy_center := enemy.position + enemy.size * 0.5
 		var to_player := player_center - enemy_center
 		if to_player.length() > 1.0:
-			enemy.position += to_player.normalized() * enemy_speed * delta
+			var dir := to_player.normalized()
+			enemy.position += dir * enemy_speed * delta
+			enemy.rotation = dir.angle() + PI
 
 func _spawn_yellow_dot() -> void:
-	var dot := ColorRect.new()
-	dot.color = Color.YELLOW
+	var dot := TextureRect.new()
+	dot.texture = _bullet_tex
+	dot.custom_minimum_size = Vector2.ZERO
+	dot.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	dot.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	add_child(dot)
 	dot.size = Vector2(dot_size, dot_size)
+	dot.pivot_offset = dot.size * 0.5
 
 	var cube_center := hand_pointer.position + hand_pointer.size * 0.5
 	dot.position = cube_center - dot.size * 0.5
-	add_child(dot)
 
 	var facing_dir := Vector2.RIGHT.rotated(hand_pointer.rotation).normalized()
+	dot.rotation = facing_dir.angle()
 
 	_active_dots.append({
 		"node": dot,
@@ -398,7 +451,7 @@ func _update_yellow_dots(delta: float) -> void:
 	var viewport_size := get_viewport_rect().size
 	for i in range(_active_dots.size() - 1, -1, -1):
 		var item: Dictionary = _active_dots[i]
-		var dot: ColorRect = item["node"]
+		var dot: TextureRect = item["node"]
 		var dir: Vector2 = item["dir"]
 		var age: float = float(item["age"]) + delta
 
@@ -420,7 +473,7 @@ func _update_yellow_dots(delta: float) -> void:
 
 func _check_dot_enemy_collisions() -> void:
 	for d_idx in range(_active_dots.size() - 1, -1, -1):
-		var dot: ColorRect = _active_dots[d_idx]["node"]
+		var dot: TextureRect = _active_dots[d_idx]["node"]
 		if not is_instance_valid(dot):
 			_active_dots.remove_at(d_idx)
 			continue
@@ -428,16 +481,16 @@ func _check_dot_enemy_collisions() -> void:
 		var dot_rect := Rect2(dot.position, dot.size)
 		var hit := false
 
-		for e_idx in range(_enemy_blocks.size() - 1, -1, -1):
-			var enemy: ColorRect = _enemy_blocks[e_idx]
+		for e_idx in range(_enemy_nodes.size() - 1, -1, -1):
+			var enemy: TextureRect = _enemy_nodes[e_idx]
 			if not is_instance_valid(enemy):
-				_enemy_blocks.remove_at(e_idx)
+				_enemy_nodes.remove_at(e_idx)
 				continue
 
 			var enemy_rect := Rect2(enemy.position, enemy.size)
 			if dot_rect.intersects(enemy_rect):
 				enemy.queue_free()
-				_enemy_blocks.remove_at(e_idx)
+				_enemy_nodes.remove_at(e_idx)
 				hit = true
 				break
 
@@ -449,7 +502,7 @@ func _check_player_enemy_collisions() -> void:
 	if not is_instance_valid(hand_pointer):
 		return
 	var player_rect := Rect2(hand_pointer.position, hand_pointer.size)
-	for enemy in _enemy_blocks:
+	for enemy in _enemy_nodes:
 		if not is_instance_valid(enemy):
 			continue
 		var enemy_rect := Rect2(enemy.position, enemy.size)
