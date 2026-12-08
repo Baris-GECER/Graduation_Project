@@ -21,10 +21,11 @@ extends Node2D
 @export var start_borderless: bool = false
 @export var fit_to_usable_screen: bool = true
 
-# Piksel art sprite yolları
+# Piksel art sprite ve arka plan yolları
 @export var player_sprite_path: String = "res://assets/sprites/player_topdown.png"
 @export var enemy_sprite_path: String = "res://assets/sprites/enemy_topdown.png"
 @export var bullet_sprite_path: String = "res://assets/sprites/bullet_topdown.png"
+@export var background_sprite_path: String = "res://assets/sprites/bg_space.jpeg"
 
 # Gömülü kamera arayüz ayarları (sol üst konum - dikdörtgen)
 @export var cam_view_size: Vector2 = Vector2(480, 270)
@@ -51,7 +52,9 @@ var _python_pid: int = -1
 var _player_tex: Texture2D
 var _enemy_tex: Texture2D
 var _bullet_tex: Texture2D
+var _bg_tex: Texture2D
 var _player_sprite: TextureRect
+var _bg_rect: TextureRect
 
 var _game_over_panel: Control
 var _game_over_label: Label
@@ -67,6 +70,7 @@ func _ready() -> void:
 	_rng.randomize()
 	_load_pixel_textures()
 	_start_python_service()
+	_create_background()
 	_setup_player_sprite()
 
 	var win := get_window()
@@ -79,6 +83,7 @@ func _ready() -> void:
 		if fit_to_usable_screen:
 			_fit_window_to_usable_area(win)
 
+	_position_background()
 	_reset_player_to_center()
 	_create_embedded_camera_view()
 	_create_game_over_ui()
@@ -121,6 +126,27 @@ func _load_pixel_textures() -> void:
 		_enemy_tex = load(enemy_sprite_path)
 	if ResourceLoader.exists(bullet_sprite_path):
 		_bullet_tex = load(bullet_sprite_path)
+	if ResourceLoader.exists(background_sprite_path):
+		_bg_tex = load(background_sprite_path)
+
+func _create_background() -> void:
+	_bg_rect = TextureRect.new()
+	_bg_rect.name = "SpaceBackground"
+	_bg_rect.texture = _bg_tex
+	_bg_rect.z_index = -10
+	_bg_rect.custom_minimum_size = Vector2.ZERO
+	_bg_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_bg_rect.stretch_mode = TextureRect.STRETCH_SCALE
+	_bg_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_bg_rect)
+	_position_background()
+
+func _position_background() -> void:
+	if _bg_rect == null:
+		return
+	var vp_size := get_viewport_rect().size
+	_bg_rect.position = Vector2.ZERO
+	_bg_rect.size = vp_size
 
 func _setup_player_sprite() -> void:
 	if hand_pointer == null:
@@ -305,6 +331,7 @@ func _set_status(msg: String) -> void:
 		status_label.text = msg
 
 func _process(delta: float) -> void:
+	_position_background()
 	_position_camera_view()
 
 	if _is_game_over:
